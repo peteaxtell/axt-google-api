@@ -1,0 +1,28 @@
+[project]
+name = "axt-google-api"
+version = "0.1.0"
+description = "Python client library for the Google API"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "google-api-python-client>=2.202.0",
+    "google-auth-oauthlib>=1.5.0",
+    "pydantic>=2.13.1",
+    "pydantic-settings>=2.13.1",
+]
+
+[build-system]
+requires = ["uv_build>=0.8.9,<0.9.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "axt_google_api"
+
+[tool.semantic_release]
+commit_parser = "conventional"
+version_toml = ["pyproject.toml:project.version"]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.17.5",
+]
