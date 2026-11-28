@@ -104,6 +104,29 @@ def test_fetch_email_converts_not_found_to_custom_exception() -> None:
         client.fetch_email("missing", client=service)
 
 
+def test_fetch_email_retries_rate_limit_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = make_client()
+    service = Mock()
+    execute = service.users.return_value.messages.return_value.get.return_value.execute
+    execute.side_effect = [
+        HttpError(httplib2.Response({"status": "429"}), b"rate limit"),
+        {
+            "id": "message-1",
+            "payload": {"headers": [], "mimeType": "text/plain", "body": {}},
+        },
+    ]
+    service.__enter__ = Mock(return_value=service)
+    service.__exit__ = Mock(return_value=False)
+    monkeypatch.setattr(client._execute_with_backoff.retry, "sleep", lambda _: None)
+
+    message = client.fetch_email("message-1", client=service)
+
+    assert message["id"] == "message-1"
+    assert execute.call_count == 2
+
+
 def test_fetch_received_email_history_converts_not_found_to_custom_exception(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -121,6 +144,28 @@ def test_fetch_received_email_history_converts_not_found_to_custom_exception(
         match="History ID 123 not found",
     ):
         client.fetch_received_email_history(history_id=123)
+
+
+def test_fetch_received_email_history_retries_rate_limit_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = make_client()
+    service = Mock()
+    request = service.users.return_value.history.return_value.list.return_value
+    request.execute.side_effect = [
+        HttpError(httplib2.Response({"status": "429"}), b"rate limit"),
+        {"history": []},
+    ]
+    service.users.return_value.history.return_value.list_next.return_value = None
+    service.__enter__ = Mock(return_value=service)
+    service.__exit__ = Mock(return_value=False)
+    monkeypatch.setattr(client, "_build_client", lambda: service)
+    monkeypatch.setattr(client._execute_with_backoff.retry, "sleep", lambda _: None)
+
+    emails = client.fetch_received_email_history(history_id=123)
+
+    assert emails == []
+    assert request.execute.call_count == 2
 
 
 def test_fetch_received_email_history_paginates_and_filters(monkeypatch) -> None:

@@ -1,9 +1,21 @@
 import base64
+from typing import Any
 
 from googleapiclient.errors import HttpError
+from googleapiclient.http import HttpRequest
 from pydantic import SecretStr
+from tenacity import (
+    retry,
+    retry_if_exception,
+    stop_after_attempt,
+    wait_random_exponential,
+)
 
 from axt_google_api.base import GoogleClient
+
+
+def _is_rate_limit_error(error: BaseException) -> bool:
+    return isinstance(error, HttpError) and error.resp.status == 429
 
 
 class GmailNotFoundError(ValueError):
@@ -12,6 +24,16 @@ class GmailNotFoundError(ValueError):
 
 class GmailClient(GoogleClient):
     """Client for interacting with the Gmail API."""
+
+    @staticmethod
+    @retry(
+        retry=retry_if_exception(_is_rate_limit_error),
+        wait=wait_random_exponential(multiplier=1, min=1, max=60),
+        stop=stop_after_attempt(5),
+        reraise=True,
+    )
+    def _execute_with_backoff(request: HttpRequest) -> Any:
+        return request.execute()
 
     def __init__(
         self,
@@ -65,8 +87,8 @@ class GmailClient(GoogleClient):
 
         with client as service:
             try:
-                message = (
-                    service.users().messages().get(userId="me", id=message_id).execute()
+                message = self._execute_with_backoff(
+                    service.users().messages().get(userId="me", id=message_id)
                 )
 
                 headers = {
@@ -120,7 +142,7 @@ class GmailClient(GoogleClient):
             )
             while request is not None:
                 try:
-                    response = request.execute()
+                    response = self._execute_with_backoff(request)
                 except HttpError as e:
                     if e.resp.status == 404:
                         raise GmailNotFoundError(
