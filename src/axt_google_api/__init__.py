@@ -1,6 +1,5 @@
-from .gmail import GmailClient, GmailNotFoundError
+from .gmail import GmailClient
 
 __all__ = [
-    "GmailClient",
-    "GmailNotFoundError",
+    "GmailClient"
 ]

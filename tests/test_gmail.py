@@ -5,8 +5,10 @@ import httplib2
 import pytest
 from googleapiclient.errors import HttpError
 from pydantic import SecretStr
+from tenacity import wait_fixed
 
-from axt_google_api.gmail import GmailClient, GmailNotFoundError
+from axt_google_api.exceptions import ApiRateLimitError
+from axt_google_api.gmail import GmailClient, HistoryNotFoundError, MessageNotFoundError
 
 
 def make_client() -> GmailClient:
@@ -100,31 +102,25 @@ def test_fetch_email_converts_not_found_to_custom_exception() -> None:
     service.__enter__ = Mock(return_value=service)
     service.__exit__ = Mock(return_value=False)
 
-    with pytest.raises(GmailNotFoundError, match="Message ID missing not found"):
+    with pytest.raises(MessageNotFoundError, match="Message ID missing not found"):
         client.fetch_email("missing", client=service)
 
 
-def test_fetch_email_retries_rate_limit_response(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_fetch_email_executes_without_google_api_retries() -> None:
     client = make_client()
     service = Mock()
     execute = service.users.return_value.messages.return_value.get.return_value.execute
-    execute.side_effect = [
-        HttpError(httplib2.Response({"status": "429"}), b"rate limit"),
-        {
-            "id": "message-1",
-            "payload": {"headers": [], "mimeType": "text/plain", "body": {}},
-        },
-    ]
+    execute.return_value = {
+        "id": "message-1",
+        "payload": {"headers": [], "mimeType": "text/plain", "body": {}},
+    }
     service.__enter__ = Mock(return_value=service)
     service.__exit__ = Mock(return_value=False)
-    monkeypatch.setattr(client._execute_with_backoff.retry, "sleep", lambda _: None)
 
     message = client.fetch_email("message-1", client=service)
 
     assert message["id"] == "message-1"
-    assert execute.call_count == 2
+    execute.assert_called_once_with()
 
 
 def test_fetch_received_email_history_converts_not_found_to_custom_exception(
@@ -140,32 +136,103 @@ def test_fetch_received_email_history_converts_not_found_to_custom_exception(
     monkeypatch.setattr(client, "_build_client", lambda: service)
 
     with pytest.raises(
-        GmailNotFoundError,
+        HistoryNotFoundError,
         match="History ID 123 not found",
     ):
         client.fetch_received_email_history(history_id=123)
 
 
-def test_fetch_received_email_history_retries_rate_limit_response(
+def test_fetch_received_email_history_executes_without_google_api_retries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client = make_client()
     service = Mock()
     request = service.users.return_value.history.return_value.list.return_value
-    request.execute.side_effect = [
-        HttpError(httplib2.Response({"status": "429"}), b"rate limit"),
-        {"history": []},
-    ]
+    request.execute.return_value = {"history": []}
     service.users.return_value.history.return_value.list_next.return_value = None
     service.__enter__ = Mock(return_value=service)
     service.__exit__ = Mock(return_value=False)
     monkeypatch.setattr(client, "_build_client", lambda: service)
-    monkeypatch.setattr(client._execute_with_backoff.retry, "sleep", lambda _: None)
 
     emails = client.fetch_received_email_history(history_id=123)
 
     assert emails == []
-    assert request.execute.call_count == 2
+    request.execute.assert_called_once_with()
+
+
+def test_execute_with_429_retry_uses_exponential_jitter(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = make_client()
+    execute = Mock(
+        side_effect=[
+            HttpError(httplib2.Response({"status": "429"}), b"rate limited"),
+            {"ok": True},
+        ]
+    )
+    monkeypatch.setattr("axt_google_api.gmail.wait_random_exponential", lambda **_: wait_fixed(0))
+
+    result = client._execute_with_quota_retry(execute)
+
+    assert result == {"ok": True}
+    assert execute.call_count == 2
+
+
+def test_execute_with_429_retry_does_not_retry_other_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = make_client()
+    error = HttpError(httplib2.Response({"status": "503"}), b"unavailable")
+    execute = Mock(side_effect=error)
+    with pytest.raises(HttpError):
+        client._execute_with_quota_retry(execute)
+
+    execute.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "reason",
+    ["dailyLimitExceeded", "rateLimitExceeded", "userRateLimitExceeded"],
+)
+def test_execute_with_429_retry_retries_quota_403_reasons(
+    reason: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = make_client()
+    error = HttpError(
+        httplib2.Response({"status": "403"}),
+        f'{{"error": {{"errors": [{{"reason": "{reason}"}}]}}}}'.encode(),
+    )
+    execute = Mock(side_effect=[error, {"ok": True}])
+    monkeypatch.setattr("axt_google_api.gmail.wait_random_exponential", lambda **_: wait_fixed(0))
+
+    assert client._execute_with_quota_retry(execute) == {"ok": True}
+    assert execute.call_count == 2
+
+
+def test_execute_with_429_retry_does_not_retry_non_quota_403(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = make_client()
+    error = HttpError(
+        httplib2.Response({"status": "403"}),
+        b'{"error": {"errors": [{"reason": "domainPolicy"}]}}',
+    )
+    execute = Mock(side_effect=error)
+    with pytest.raises(HttpError):
+        client._execute_with_quota_retry(execute)
+
+    execute.assert_called_once_with()
+
+
+def test_execute_with_quota_retry_raises_custom_error_when_exhausted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = make_client()
+    error = HttpError(httplib2.Response({"status": "429"}), b"rate limited")
+    execute = Mock(side_effect=error)
+    monkeypatch.setattr("axt_google_api.gmail.wait_random_exponential", lambda **_: wait_fixed(0))
+
+    with pytest.raises(ApiRateLimitError, match="after 6 attempts") as raised:
+        client._execute_with_quota_retry(execute)
+
+    assert execute.call_count == 6
+    assert raised.value.__cause__ is error
 
 
 def test_fetch_received_email_history_paginates_and_filters(monkeypatch) -> None:
