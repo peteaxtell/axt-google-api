@@ -127,6 +127,12 @@ class GmailClient(GoogleClient):
             A list of dictionaries containing the email information.
         """
 
+        added_ids = set()
+        deleted_ids = set()
+        trash_ids = set()
+
+        history_records: list[dict] = []
+
         added_messages = []
 
         with self._build_client() as service:
@@ -137,7 +143,6 @@ class GmailClient(GoogleClient):
                     userId="me",
                     startHistoryId=history_id,
                     maxResults=max_results,
-                    historyTypes=["messageAdded"],
                 )
             )
             while request is not None:
@@ -149,24 +154,38 @@ class GmailClient(GoogleClient):
                             f"History ID {history_id} not found. It may be too old or invalid."
                         ) from e
                     raise
-                added_messages.extend(
-                    message
-                    for h in response.get("history", [])
-                    for message in h.get("messagesAdded", [])
-                    if not exclude_message_ids
-                    or message["message"]["id"] not in exclude_message_ids
-                )
+
+                history_records.extend(response.get("history", []))
 
                 request = service.users().history().list_next(request, response)
 
-        emails = []
+        for history in history_records:
+            if added := history.get("messagesAdded", []):
+                for message in added:
+                    if (
+                        not exclude_message_ids
+                        or message["message"]["id"] not in exclude_message_ids
+                    ):
+                        added_ids.add(message["message"]["id"])
 
-        for message in added_messages:
-            message = self.fetch_email(message["message"]["id"])
-            if senders_filter is None or any(
-                message["sender"] is not None and s in message["sender"]
-                for s in senders_filter
-            ):
-                emails.append(message)
+            if deleted := history.get("messagesDeleted", []):
+                for message in deleted:
+                    deleted_ids.add(message["message"]["id"])
 
-        return emails
+            if labels_added := history.get("labelsAdded", []):
+                for message in labels_added:
+                    if "TRASH" in message["labelIds"]:
+                        trash_ids.add(message["message"]["id"])
+
+        retained_ids = added_ids - deleted_ids - trash_ids
+
+        for message_id in retained_ids:
+            try:
+                message = self.fetch_email(message_id)
+            except GmailNotFoundError:
+                continue
+
+            if senders_filter is None or message["sender"] in senders_filter:
+                added_messages.append(message)
+
+        return added_messages

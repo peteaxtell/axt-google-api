@@ -177,10 +177,16 @@ def test_fetch_received_email_history_paginates_and_filters(monkeypatch) -> None
         "history": [
             {"messagesAdded": [{"message": {"id": "include"}}]},
             {"messagesAdded": [{"message": {"id": "exclude"}}]},
+            {"messagesAdded": [{"message": {"id": "deleted"}}]},
+            {"messagesAdded": [{"message": {"id": "trashed"}}]},
         ]
     }
     second_request.execute.return_value = {
-        "history": [{"messagesAdded": [{"message": {"id": "other-sender"}}]}]
+        "history": [
+            {"messagesAdded": [{"message": {"id": "other-sender"}}]},
+            {"messagesDeleted": [{"message": {"id": "deleted"}}]},
+            {"labelsAdded": [{"message": {"id": "trashed"}, "labelIds": ["TRASH"]}]},
+        ]
     }
     history = service.users.return_value.history.return_value
     history.list.return_value = first_request
@@ -194,10 +200,13 @@ def test_fetch_received_email_history_paginates_and_filters(monkeypatch) -> None
             "include": "alerts@example.test",
             "exclude": "alerts@example.test",
             "other-sender": "other@example.test",
+            "deleted": "alerts@example.test",
+            "trashed": "alerts@example.test",
         }[message_id]
         return {"id": message_id, "sender": sender}
 
-    monkeypatch.setattr(client, "fetch_email", fetch_email)
+    fetch_email_mock = Mock(side_effect=fetch_email)
+    monkeypatch.setattr(client, "fetch_email", fetch_email_mock)
 
     emails = client.fetch_received_email_history(
         history_id=123,
@@ -207,11 +216,14 @@ def test_fetch_received_email_history_paginates_and_filters(monkeypatch) -> None
     )
 
     assert emails == [{"id": "include", "sender": "alerts@example.test"}]
+    assert {call.args[0] for call in fetch_email_mock.call_args_list} == {
+        "include",
+        "other-sender",
+    }
     history.list.assert_called_once_with(
         userId="me",
         startHistoryId=123,
         maxResults=25,
-        historyTypes=["messageAdded"],
     )
     assert history.list_next.call_count == 2
     assert first_request.execute.called
