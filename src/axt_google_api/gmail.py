@@ -6,6 +6,10 @@ from pydantic import SecretStr
 from axt_google_api.base import GoogleClient
 
 
+class GmailNotFoundError(ValueError):
+    """Raised when a Gmail message or history record cannot be found."""
+
+
 class GmailClient(GoogleClient):
     """Client for interacting with the Gmail API."""
 
@@ -78,7 +82,9 @@ class GmailClient(GoogleClient):
                 }
             except HttpError as e:
                 if e.resp.status == 404:
-                    raise ValueError(f"Message ID {message_id} not found.") from e
+                    raise GmailNotFoundError(
+                        f"Message ID {message_id} not found."
+                    ) from e
                 raise
 
     def fetch_received_email_history(
@@ -117,7 +123,7 @@ class GmailClient(GoogleClient):
                     response = request.execute()
                 except HttpError as e:
                     if e.resp.status == 404:
-                        raise ValueError(
+                        raise GmailNotFoundError(
                             f"History ID {history_id} not found. It may be too old or invalid."
                         ) from e
                     raise

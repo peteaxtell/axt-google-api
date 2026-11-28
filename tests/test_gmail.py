@@ -6,7 +6,7 @@ import pytest
 from googleapiclient.errors import HttpError
 from pydantic import SecretStr
 
-from axt_google_api.gmail import GmailClient
+from axt_google_api.gmail import GmailClient, GmailNotFoundError
 
 
 def make_client() -> GmailClient:
@@ -91,7 +91,7 @@ def test_fetch_email_extracts_headers_and_body() -> None:
     )
 
 
-def test_fetch_email_converts_not_found_to_value_error() -> None:
+def test_fetch_email_converts_not_found_to_custom_exception() -> None:
     client = make_client()
     service = Mock()
     service.users.return_value.messages.return_value.get.return_value.execute.side_effect = HttpError(
@@ -100,8 +100,27 @@ def test_fetch_email_converts_not_found_to_value_error() -> None:
     service.__enter__ = Mock(return_value=service)
     service.__exit__ = Mock(return_value=False)
 
-    with pytest.raises(ValueError, match="Message ID missing not found"):
+    with pytest.raises(GmailNotFoundError, match="Message ID missing not found"):
         client.fetch_email("missing", client=service)
+
+
+def test_fetch_received_email_history_converts_not_found_to_custom_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = make_client()
+    service = Mock()
+    service.users.return_value.history.return_value.list.return_value.execute.side_effect = HttpError(
+        httplib2.Response({"status": "404"}), b"not found"
+    )
+    service.__enter__ = Mock(return_value=service)
+    service.__exit__ = Mock(return_value=False)
+    monkeypatch.setattr(client, "_build_client", lambda: service)
+
+    with pytest.raises(
+        GmailNotFoundError,
+        match="History ID 123 not found",
+    ):
+        client.fetch_received_email_history(history_id=123)
 
 
 def test_fetch_received_email_history_paginates_and_filters(monkeypatch) -> None:
