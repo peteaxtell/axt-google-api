@@ -25,7 +25,7 @@ ignore = [
 ]
 
 [lint.per-file-ignores]
-"tests/**" = ["S101"]  # allow assert in tests
+"tests/**" = ["S101", "S105", "S106"]  # allow assertions and test credentials
 
 [lint.isort]
 known-first-party = ["axt_google_api"]

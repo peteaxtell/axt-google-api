@@ -24,5 +24,8 @@ version_toml = ["pyproject.toml:project.version"]
 
 [dependency-groups]
 dev = [
+    "prek>=0.5.12",
+    "pytest>=9.2.0",
     "ruff>=0.17.5",
+    "ty>=0.0.112",
 ]
