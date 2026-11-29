@@ -1,5 +1,3 @@
 from .gmail import GmailClient
 
-__all__ = [
-    "GmailClient",
-]
+__all__ = ["GmailClient"]

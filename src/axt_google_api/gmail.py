@@ -1,9 +1,29 @@
 import base64
+import json
+from collections.abc import Callable
+from typing import Any
 
 from googleapiclient.errors import HttpError
 from pydantic import SecretStr
+from tenacity import (
+    RetryError,
+    Retrying,
+    retry_if_exception,
+    stop_after_attempt,
+    wait_random_exponential,
+)
 
 from axt_google_api.base import GoogleClient
+from axt_google_api.exceptions import ApiRateLimitError, MessageNotFoundError
+from axt_google_api.exceptions.exceptions import HistoryNotFoundError
+
+MAX_RETRY_ATTEMPTS = 6
+MAX_RETRY_DELAY_SECONDS = 60
+RETRYABLE_403_REASONS = {
+    "dailyLimitExceeded",
+    "rateLimitExceeded",
+    "userRateLimitExceeded",
+}
 
 
 class GmailClient(GoogleClient):
@@ -46,6 +66,44 @@ class GmailClient(GoogleClient):
 
         return ""
 
+    @staticmethod
+    def _execute_with_quota_retry(execute: Callable[[], Any]) -> Any:
+        """Retry Gmail quota errors with bounded exponential backoff and jitter."""
+        retrying = Retrying(
+            retry=retry_if_exception(GmailClient._is_retryable_quota_error),
+            wait=wait_random_exponential(min=1, max=MAX_RETRY_DELAY_SECONDS),
+            stop=stop_after_attempt(MAX_RETRY_ATTEMPTS),
+        )
+        try:
+            return retrying(execute)
+        except RetryError as error:
+            last_error = error.last_attempt.exception()
+            raise ApiRateLimitError(
+                f"Gmail API rate limit persisted after {MAX_RETRY_ATTEMPTS} attempts."
+            ) from last_error
+
+    @staticmethod
+    def _is_retryable_quota_error(error: BaseException) -> bool:
+        """Identify Gmail rate-limit responses that are safe to retry."""
+        if not isinstance(error, HttpError):
+            return False
+        if error.resp.status == 429:
+            return True
+        if error.resp.status != 403:
+            return False
+
+        try:
+            payload = json.loads(error.content)
+        except (TypeError, ValueError):
+            return False
+
+        reasons = {
+            detail.get("reason")
+            for detail in payload.get("error", {}).get("errors", [])
+            if isinstance(detail, dict)
+        }
+        return bool(reasons & RETRYABLE_403_REASONS)
+
     def fetch_email(self, message_id: str, client=None) -> dict:
         """Fetch an email by its message ID.
 
@@ -61,9 +119,8 @@ class GmailClient(GoogleClient):
 
         with client as service:
             try:
-                message = (
-                    service.users().messages().get(userId="me", id=message_id).execute()
-                )
+                request = service.users().messages().get(userId="me", id=message_id)
+                message = self._execute_with_quota_retry(request.execute)
 
                 headers = {
                     h["name"].lower(): h["value"]
@@ -78,7 +135,9 @@ class GmailClient(GoogleClient):
                 }
             except HttpError as e:
                 if e.resp.status == 404:
-                    raise ValueError(f"Message ID {message_id} not found.") from e
+                    raise MessageNotFoundError(
+                        f"Message ID {message_id} not found."
+                    ) from e
                 raise
 
     def fetch_received_email_history(
@@ -99,6 +158,12 @@ class GmailClient(GoogleClient):
             A list of dictionaries containing the email information.
         """
 
+        added_ids = set()
+        deleted_ids = set()
+        trash_ids = set()
+
+        history_records: list[dict] = []
+
         added_messages = []
 
         with self._build_client() as service:
@@ -109,36 +174,49 @@ class GmailClient(GoogleClient):
                     userId="me",
                     startHistoryId=history_id,
                     maxResults=max_results,
-                    historyTypes=["messageAdded"],
                 )
             )
             while request is not None:
                 try:
-                    response = request.execute()
+                    response = self._execute_with_quota_retry(request.execute)
                 except HttpError as e:
                     if e.resp.status == 404:
-                        raise ValueError(
+                        raise HistoryNotFoundError(
                             f"History ID {history_id} not found. It may be too old or invalid."
                         ) from e
                     raise
-                added_messages.extend(
-                    message
-                    for h in response.get("history", [])
-                    for message in h.get("messagesAdded", [])
-                    if not exclude_message_ids
-                    or message["message"]["id"] not in exclude_message_ids
-                )
+
+                history_records.extend(response.get("history", []))
 
                 request = service.users().history().list_next(request, response)
 
-        emails = []
+        for history in history_records:
+            if added := history.get("messagesAdded", []):
+                for message in added:
+                    if (
+                        not exclude_message_ids
+                        or message["message"]["id"] not in exclude_message_ids
+                    ):
+                        added_ids.add(message["message"]["id"])
 
-        for message in added_messages:
-            message = self.fetch_email(message["message"]["id"])
-            if senders_filter is None or any(
-                message["sender"] is not None and s in message["sender"]
-                for s in senders_filter
-            ):
-                emails.append(message)
+            if deleted := history.get("messagesDeleted", []):
+                for message in deleted:
+                    deleted_ids.add(message["message"]["id"])
 
-        return emails
+            if labels_added := history.get("labelsAdded", []):
+                for message in labels_added:
+                    if "TRASH" in message["labelIds"]:
+                        trash_ids.add(message["message"]["id"])
+
+        retained_ids = added_ids - deleted_ids - trash_ids
+
+        for message_id in retained_ids:
+            try:
+                message = self.fetch_email(message_id)
+            except MessageNotFoundError:
+                continue
+
+            if senders_filter is None or message["sender"] in senders_filter:
+                added_messages.append(message)
+
+        return added_messages
