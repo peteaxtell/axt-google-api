@@ -160,7 +160,9 @@ def test_fetch_received_email_history_executes_without_google_api_retries(
     request.execute.assert_called_once_with()
 
 
-def test_execute_with_429_retry_uses_exponential_jitter(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_execute_with_429_retry_uses_exponential_jitter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     client = make_client()
     execute = Mock(
         side_effect=[
@@ -168,7 +170,9 @@ def test_execute_with_429_retry_uses_exponential_jitter(monkeypatch: pytest.Monk
             {"ok": True},
         ]
     )
-    monkeypatch.setattr("axt_google_api.gmail.wait_random_exponential", lambda **_: wait_fixed(0))
+    monkeypatch.setattr(
+        "axt_google_api.gmail.wait_random_exponential", lambda **_: wait_fixed(0)
+    )
 
     result = client._execute_with_quota_retry(execute)
 
@@ -176,7 +180,9 @@ def test_execute_with_429_retry_uses_exponential_jitter(monkeypatch: pytest.Monk
     assert execute.call_count == 2
 
 
-def test_execute_with_429_retry_does_not_retry_other_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_execute_with_429_retry_does_not_retry_other_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     client = make_client()
     error = HttpError(httplib2.Response({"status": "503"}), b"unavailable")
     execute = Mock(side_effect=error)
@@ -199,7 +205,9 @@ def test_execute_with_429_retry_retries_quota_403_reasons(
         f'{{"error": {{"errors": [{{"reason": "{reason}"}}]}}}}'.encode(),
     )
     execute = Mock(side_effect=[error, {"ok": True}])
-    monkeypatch.setattr("axt_google_api.gmail.wait_random_exponential", lambda **_: wait_fixed(0))
+    monkeypatch.setattr(
+        "axt_google_api.gmail.wait_random_exponential", lambda **_: wait_fixed(0)
+    )
 
     assert client._execute_with_quota_retry(execute) == {"ok": True}
     assert execute.call_count == 2
@@ -226,7 +234,9 @@ def test_execute_with_quota_retry_raises_custom_error_when_exhausted(
     client = make_client()
     error = HttpError(httplib2.Response({"status": "429"}), b"rate limited")
     execute = Mock(side_effect=error)
-    monkeypatch.setattr("axt_google_api.gmail.wait_random_exponential", lambda **_: wait_fixed(0))
+    monkeypatch.setattr(
+        "axt_google_api.gmail.wait_random_exponential", lambda **_: wait_fixed(0)
+    )
 
     with pytest.raises(ApiRateLimitError, match="after 6 attempts") as raised:
         client._execute_with_quota_retry(execute)
